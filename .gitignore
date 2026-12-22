@@ -25,3 +25,4 @@ dist-ssr
 service-account.json
 .env
 .env.example
+tracky-local.json
