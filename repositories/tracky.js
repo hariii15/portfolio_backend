@@ -398,9 +398,14 @@ export async function createFood(input) {
 }
 
 export async function updateFood(id, input) {
+  if (!isValidId(id)) fail('Invalid food ID.');
   const existing = await getFood(id);
-  if (!existing) fail('Food not found.', 404);
-  const next = normalizeFood({ ...existing, ...input, options: input.options ?? existing.options }, existing);
+  const base = existing || { id, createdAt: new Date().toISOString(), options: [] };
+  const next = normalizeFood(
+    { ...base, ...input, options: input.options ?? base.options },
+    base
+  );
+  next.id = id;
   const db = getFirestore();
   if (db) {
     await db.collection(COLLECTIONS.foods).doc(id).set(next);
@@ -468,64 +473,74 @@ export async function createEntry(input) {
   const date = isValidDate(input.date) ? input.date : todayDate();
   const meal = MEAL_SLOTS.includes(input.meal) ? input.meal : 'snack';
   const now = new Date().toISOString();
+  const entryId = isValidId(input.id) ? input.id : randomUUID();
 
   let entry;
-  if (input.foodId && isValidId(input.foodId)) {
-    const food = await getFood(input.foodId);
-    if (!food) fail('Selected food was not found.', 404);
-    const computed = computeEntryTotals(food, {
+  // Look up food in Firestore if foodId is supplied; if a default food (def_*) isn't
+  // in Firestore yet, fall back cleanly to foodSnapshot so logging NEVER fails with 404.
+  const storedFood = input.foodId && isValidId(input.foodId) ? await getFood(input.foodId) : null;
+  const sourceFood = storedFood || (input.foodSnapshot && typeof input.foodSnapshot === 'object' ? input.foodSnapshot : null);
+
+  if (sourceFood && sourceFood.calories !== undefined) {
+    const computed = computeEntryTotals(sourceFood, {
       quantity: input.quantity,
       optionId: input.optionId,
       addonIds: input.addonIds,
       addonCounts: input.addonCounts,
     });
+    const foodName = str(sourceFood.name || input.foodName, 100);
+    if (!foodName) fail('Provide a food name.');
     entry = {
-      id: randomUUID(),
+      id: entryId,
       date,
       meal,
-      foodId: food.id,
-      foodName: food.name,
-      category: food.category,
+      foodId: str(storedFood?.id || input.foodId, 80),
+      foodName,
+      category: str(storedFood?.category || sourceFood.category || input.category, 30) || 'custom',
       ...computed,
       foodSnapshot: {
-        name: food.name,
-        servingLabel: food.servingLabel,
-        calories: food.calories,
-        protein: food.protein,
-        carbs: food.carbs,
-        fat: food.fat,
-        fiber: food.fiber,
-        sugar: food.sugar,
-        sodium: food.sodium,
-        options: food.options || [],
+        name: foodName,
+        category: str(sourceFood.category || input.category, 30) || 'custom',
+        servingLabel: str(sourceFood.servingLabel, 40) || '1 serving',
+        calories: Number(sourceFood.calories) || 0,
+        protein: Number(sourceFood.protein) || 0,
+        carbs: Number(sourceFood.carbs) || 0,
+        fat: Number(sourceFood.fat) || 0,
+        fiber: Number(sourceFood.fiber) || 0,
+        sugar: Number(sourceFood.sugar) || 0,
+        sodium: Number(sourceFood.sodium) || 0,
+        options: Array.isArray(sourceFood.options) ? sourceFood.options : [],
       },
-      notes: str(input.notes, 200),
+      oatmealState: input.oatmealState && typeof input.oatmealState === 'object' ? input.oatmealState : null,
+      notes: str(input.notes, 300),
       createdAt: now,
       updatedAt: now,
     };
   } else {
-    // Allow quick one-off manual log without polluting the food library.
+    // Allow quick one-off manual log & Oat Meal bowl entries without polluting the food library.
     const foodName = str(input.foodName, 100);
     if (!foodName) fail('Provide a food or quick-log name.');
     const nutrients = normalizeNutrients(input);
     entry = {
-      id: randomUUID(),
+      id: entryId,
       date,
       meal,
-      foodId: '',
+      foodId: str(input.foodId, 80),
       foodName,
-      category: 'custom',
+      category: str(input.category, 30) || 'custom',
       quantity: num(input.quantity, { min: 0.05, max: 100, fallback: 1, round: 2 }),
-      optionId: '',
-      optionLabel: '',
-      addonIds: [],
+      optionId: str(input.optionId, 80),
+      optionLabel: str(input.optionLabel, 80),
+      addonIds: Array.isArray(input.addonIds) ? input.addonIds.slice(0, 20) : [],
+      addonCounts: input.addonCounts && typeof input.addonCounts === 'object' ? input.addonCounts : {},
       addonLabels: Array.isArray(input.addonLabels)
         ? input.addonLabels.map((l) => str(l, 60)).filter(Boolean).slice(0, 20)
         : [],
       servingLabel: str(input.servingLabel, 40) || '1 serving',
       ...nutrients,
       foodSnapshot: null,
-      notes: str(input.notes, 200),
+      oatmealState: input.oatmealState && typeof input.oatmealState === 'object' ? input.oatmealState : null,
+      notes: str(input.notes, 300),
       createdAt: now,
       updatedAt: now,
     };
@@ -544,14 +559,29 @@ export async function createEntry(input) {
 
 export async function updateEntry(id, input) {
   const existing = await getEntry(id);
-  if (!existing) fail('Entry not found.', 404);
+  if (!existing) {
+    // If client edited an offline entry that hasn't synced yet, create it cleanly instead of 404.
+    if (input && (input.foodName || input.foodSnapshot || input.calories !== undefined)) {
+      return createEntry({ ...input, id });
+    }
+    fail('Entry not found.', 404);
+  }
   const date = input.date && isValidDate(input.date) ? input.date : existing.date;
   const meal = input.meal && MEAL_SLOTS.includes(input.meal) ? input.meal : existing.meal;
   const now = new Date().toISOString();
 
   let next;
-  const sourceFood = existing.foodSnapshot || (existing.foodId ? await getFood(existing.foodId) : null);
-  if (sourceFood && (input.quantity !== undefined || input.optionId !== undefined || input.addonIds !== undefined || input.addonCounts !== undefined)) {
+  const sourceFood =
+    input.foodSnapshot ||
+    existing.foodSnapshot ||
+    (existing.foodId ? await getFood(existing.foodId) : null);
+
+  if (
+    sourceFood &&
+    !input.oatmealState &&
+    input.calories === undefined &&
+    (input.quantity !== undefined || input.optionId !== undefined || input.addonIds !== undefined || input.addonCounts !== undefined)
+  ) {
     const computed = computeEntryTotals(sourceFood, {
       quantity: input.quantity ?? existing.quantity,
       optionId: input.optionId ?? existing.optionId,
@@ -563,21 +593,30 @@ export async function updateEntry(id, input) {
       date,
       meal,
       ...computed,
-      notes: input.notes !== undefined ? str(input.notes, 200) : existing.notes,
+      notes: input.notes !== undefined ? str(input.notes, 300) : existing.notes,
       updatedAt: now,
     };
   } else {
-    const nutrients = input.calories !== undefined || input.protein !== undefined || input.carbs !== undefined || input.fat !== undefined
-      ? normalizeNutrients({ ...existing, ...input })
-      : {};
+    const hasMacros =
+      input.calories !== undefined ||
+      input.protein !== undefined ||
+      input.carbs !== undefined ||
+      input.fat !== undefined;
+    const nutrients = hasMacros ? normalizeNutrients({ ...existing, ...input }) : {};
     next = {
       ...existing,
       date,
       meal,
       foodName: input.foodName !== undefined ? str(input.foodName, 100) || existing.foodName : existing.foodName,
       quantity: input.quantity !== undefined ? num(input.quantity, { min: 0.05, max: 100, fallback: existing.quantity, round: 2 }) : existing.quantity,
+      ...(Array.isArray(input.addonLabels)
+        ? { addonLabels: input.addonLabels.map((l) => str(l, 60)).filter(Boolean).slice(0, 20) }
+        : null),
+      ...(input.oatmealState && typeof input.oatmealState === 'object'
+        ? { oatmealState: input.oatmealState }
+        : null),
       ...nutrients,
-      notes: input.notes !== undefined ? str(input.notes, 200) : existing.notes,
+      notes: input.notes !== undefined ? str(input.notes, 300) : existing.notes,
       updatedAt: now,
     };
   }
